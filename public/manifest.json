@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Tab Pitch Monitor",
+  "version": "0.1.0",
+  "description": "Real-time Chrome tab audio pitch detection, visualization, and CSV logging.",
+  "permissions": [
+    "tabCapture",
+    "sidePanel",
+    "offscreen",
+    "storage",
+    "tabs",
+    "activeTab"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Open Tab Pitch Monitor"
+  }
+}

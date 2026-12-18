@@ -1,0 +1,278 @@
+import { frequencyToNoteInfo } from '../core/note';
+import { createEmptySession, emptyStats, formatCsv, updateStatsWithEntry } from '../core/session';
+import type { PitchDetectionResult, PitchLogEntry, PitchStats, TabPitchSession } from '../core/types';
+import type { ExtensionMessage } from '../extension/messages';
+import { PitchChart } from './chart';
+
+const statusBadge = document.getElementById('status-badge') as HTMLSpanElement;
+const btnToggle = document.getElementById('btn-toggle') as HTMLButtonElement;
+const btnClear = document.getElementById('btn-clear') as HTMLButtonElement;
+const btnExport = document.getElementById('btn-export') as HTMLButtonElement;
+const errorBanner = document.getElementById('error-banner') as HTMLDivElement;
+
+const currentNoteEl = document.getElementById('current-note') as HTMLDivElement;
+const currentFreqEl = document.getElementById('current-freq') as HTMLSpanElement;
+const currentCentsEl = document.getElementById('current-cents') as HTMLSpanElement;
+
+const statMaxNoteEl = document.getElementById('stat-max-note') as HTMLDivElement;
+const statMaxFreqEl = document.getElementById('stat-max-freq') as HTMLDivElement;
+const statMinNoteEl = document.getElementById('stat-min-note') as HTMLDivElement;
+const statMinFreqEl = document.getElementById('stat-min-freq') as HTMLDivElement;
+const statCountEl = document.getElementById('stat-count') as HTMLDivElement;
+
+const timelineListEl = document.getElementById('timeline-list') as HTMLDivElement;
+const chart = new PitchChart(document.getElementById('pitch-chart') as HTMLCanvasElement);
+
+let currentTabId: number | null = null;
+let session: TabPitchSession = createEmptySession(0);
+
+function isExtensionContext(): boolean {
+  return typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
+}
+
+function showError(msg: string | null): void {
+  if (!msg) {
+    errorBanner.hidden = true;
+    errorBanner.textContent = '';
+    return;
+  }
+  errorBanner.hidden = false;
+  errorBanner.textContent = msg;
+}
+
+function formatCents(cents: number): string {
+  const sign = cents > 0 ? '+' : '';
+  return `${sign}${cents} cents`;
+}
+
+function renderCurrentPitch(pitch: PitchDetectionResult | null): void {
+  if (!pitch) {
+    currentNoteEl.textContent = '--';
+    currentFreqEl.textContent = '-- Hz';
+    currentCentsEl.textContent = '-- cents';
+    return;
+  }
+  currentNoteEl.textContent = pitch.note;
+  currentFreqEl.textContent = `${pitch.frequency.toFixed(1)} Hz`;
+  currentCentsEl.textContent = formatCents(pitch.cents);
+}
+
+function renderStats(stats: PitchStats): void {
+  statCountEl.textContent = String(stats.count);
+  statMaxNoteEl.textContent = stats.maxEntry ? stats.maxEntry.note : '--';
+  statMaxFreqEl.textContent = stats.maxEntry ? `${stats.maxEntry.frequencyHz.toFixed(1)} Hz` : '-- Hz';
+  statMinNoteEl.textContent = stats.minEntry ? stats.minEntry.note : '--';
+  statMinFreqEl.textContent = stats.minEntry ? `${stats.minEntry.frequencyHz.toFixed(1)} Hz` : '-- Hz';
+  btnExport.disabled = stats.count === 0;
+}
+
+function createTimelineRow(entry: PitchLogEntry): HTMLDivElement {
+  const row = document.createElement('div');
+  row.className = 'timeline-row';
+
+  const timeSpan = document.createElement('span');
+  timeSpan.textContent = `${entry.elapsedSec.toFixed(1)}s`;
+
+  const noteSpan = document.createElement('span');
+  noteSpan.textContent = entry.note;
+
+  const freqSpan = document.createElement('span');
+  freqSpan.textContent = `${entry.frequencyHz.toFixed(1)} Hz`;
+
+  row.append(timeSpan, noteSpan, freqSpan);
+  return row;
+}
+
+function renderTimeline(entries: readonly PitchLogEntry[]): void {
+  timelineListEl.textContent = '';
+  if (entries.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'timeline-empty';
+    empty.textContent = '尚無音高紀錄';
+    timelineListEl.append(empty);
+    return;
+  }
+
+  const recent = entries.slice(-100).reverse();
+  const fragment = document.createDocumentFragment();
+  for (const entry of recent) {
+    fragment.append(createTimelineRow(entry));
+  }
+  timelineListEl.append(fragment);
+}
+
+function renderControls(): void {
+  if (session.isCapturing) {
+    statusBadge.textContent = '監聽中';
+    statusBadge.classList.add('active');
+    btnToggle.textContent = '停止監聽';
+    btnToggle.classList.remove('primary');
+    btnToggle.classList.add('danger');
+  } else {
+    statusBadge.textContent = '待命中';
+    statusBadge.classList.remove('active');
+    btnToggle.textContent = '開始監聽';
+    btnToggle.classList.remove('danger');
+    btnToggle.classList.add('primary');
+  }
+}
+
+function renderAll(): void {
+  renderControls();
+  renderStats(session.stats);
+  renderTimeline(session.entries);
+  chart.render(session.entries);
+}
+
+function exportCsv(): void {
+  if (session.entries.length === 0) return;
+  const csv = formatCsv(session.entries);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `pitch-log-tab-${session.tabId}-${Date.now()}.csv`;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+async function resolveActiveTabId(): Promise<number | null> {
+  if (!isExtensionContext()) return 1;
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab?.id ?? null;
+}
+
+async function syncFromBackground(tabId: number): Promise<void> {
+  currentTabId = tabId;
+  const response = (await chrome.runtime.sendMessage({
+    type: 'GET_STATE',
+    tabId,
+  } satisfies ExtensionMessage)) as { session: TabPitchSession } | undefined;
+
+  if (response?.session) {
+    session = response.session;
+    renderAll();
+  }
+}
+
+btnToggle.addEventListener('click', () => {
+  showError(null);
+  if (!isExtensionContext()) {
+    session.isCapturing = !session.isCapturing;
+    renderControls();
+    return;
+  }
+  if (currentTabId === null) return;
+  const type = session.isCapturing ? 'STOP_CAPTURE' : 'START_CAPTURE';
+  void chrome.runtime.sendMessage({ type, tabId: currentTabId } satisfies ExtensionMessage);
+});
+
+btnClear.addEventListener('click', () => {
+  showError(null);
+  if (!isExtensionContext()) {
+    session.entries = [];
+    session.stats = emptyStats();
+    renderCurrentPitch(null);
+    renderAll();
+    return;
+  }
+  if (currentTabId === null) return;
+  void chrome.runtime.sendMessage({ type: 'CLEAR_LOG', tabId: currentTabId } satisfies ExtensionMessage);
+});
+
+btnExport.addEventListener('click', exportCsv);
+
+if (isExtensionContext()) {
+  chrome.runtime.onMessage.addListener((message: ExtensionMessage) => {
+    if (message.type === 'STATE_SYNC' && message.session.tabId === currentTabId) {
+      session = message.session;
+      if (!session.isCapturing) {
+        renderCurrentPitch(null);
+      }
+      renderAll();
+    } else if (message.type === 'PITCH_UPDATE' && message.tabId === currentTabId) {
+      renderCurrentPitch(message.pitch);
+      session.stats = message.stats;
+      renderStats(session.stats);
+      if (message.entry) {
+        session.entries.push(message.entry);
+        if (timelineListEl.querySelector('.timeline-empty')) {
+          timelineListEl.textContent = '';
+        }
+        timelineListEl.prepend(createTimelineRow(message.entry));
+        while (timelineListEl.children.length > 100) {
+          timelineListEl.lastElementChild?.remove();
+        }
+      }
+      chart.render(session.entries);
+    } else if (message.type === 'CAPTURE_ERROR' && message.tabId === currentTabId) {
+      showError(message.error);
+    }
+  });
+
+  chrome.tabs.onActivated.addListener(({ tabId }) => {
+    renderCurrentPitch(null);
+    void syncFromBackground(tabId);
+  });
+
+  void resolveActiveTabId().then((tabId) => {
+    if (tabId !== null) {
+      void syncFromBackground(tabId);
+    }
+  });
+} else {
+  renderAll();
+}
+
+// Expose preview/test hook when running outside extension or with ?demo=1
+declare global {
+  interface Window {
+    __PITCH_MONITOR_TEST__?: {
+      injectFrequencies: (frequencies: number[]) => void;
+      getCsv: () => string;
+    };
+  }
+}
+
+function injectSimulatedFrequencies(frequencies: number[]): void {
+  const baseTime = Date.now();
+  session = createEmptySession(1);
+  session.isCapturing = true;
+  session.startedAt = baseTime;
+
+  let lastPitch: PitchDetectionResult | null = null;
+  frequencies.forEach((freq, idx) => {
+    const info = frequencyToNoteInfo(freq);
+    const elapsedSec = idx * 0.4;
+    const entry: PitchLogEntry = {
+      timestamp: baseTime + idx * 400,
+      elapsedSec,
+      note: info.note,
+      midi: info.midi,
+      frequencyHz: freq,
+      cents: info.cents,
+    };
+    session.entries.push(entry);
+    session.stats = updateStatsWithEntry(session.stats, entry);
+    lastPitch = {
+      frequency: freq,
+      note: info.note,
+      midi: info.midi,
+      cents: info.cents,
+      clarity: 0.98,
+      rms: 0.25,
+    };
+  });
+
+  renderCurrentPitch(lastPitch);
+  renderAll();
+}
+
+window.__PITCH_MONITOR_TEST__ = {
+  injectFrequencies: injectSimulatedFrequencies,
+  getCsv: () => formatCsv(session.entries),
+};
+
+if (new URLSearchParams(window.location.search).get('demo') === '1') {
+  injectSimulatedFrequencies([130.81, 164.81, 196.0, 261.63, 329.63, 440.0, 493.88, 523.25]);
+}
