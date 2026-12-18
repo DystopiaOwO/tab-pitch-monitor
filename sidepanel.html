@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tab Pitch Monitor</title>
+    <link rel="stylesheet" href="/src/ui/sidepanel.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="header">
+        <div class="title-row">
+          <h1 class="title">Tab Pitch Monitor</h1>
+          <span id="status-badge" class="status-badge">待命中</span>
+        </div>
+        <div class="controls">
+          <button id="btn-toggle" class="primary" type="button">開始監聽</button>
+          <button id="btn-clear" type="button">清空</button>
+          <button id="btn-export" type="button" disabled>匯出 CSV</button>
+        </div>
+      </header>
+
+      <div id="error-banner" class="error-banner" hidden></div>
+
+      <section class="card" aria-label="當前音高">
+        <div class="card-label">當前音高</div>
+        <div class="current-pitch">
+          <div id="current-note" class="current-note">--</div>
+          <div class="current-meta">
+            <span id="current-freq">-- Hz</span>
+            <span id="current-cents">-- cents</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-label="記錄的音高">
+        <div class="card-label">記錄的音高</div>
+        <div class="stats-grid">
+          <div class="stat-box">
+            <div class="stat-title">最高音</div>
+            <div id="stat-max-note" class="stat-value">--</div>
+            <div id="stat-max-freq" class="stat-sub">-- Hz</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-title">最低音</div>
+            <div id="stat-min-note" class="stat-value">--</div>
+            <div id="stat-min-freq" class="stat-sub">-- Hz</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-title">紀錄筆數</div>
+            <div id="stat-count" class="stat-value">0</div>
+            <div class="stat-sub">筆</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" aria-label="音高紀錄曲線">
+        <div class="card-label">音高紀錄曲線 (C2 – C6)</div>
+        <canvas id="pitch-chart" width="340" height="190"></canvas>
+      </section>
+
+      <section class="card" aria-label="時間軸列表">
+        <div class="card-label">時間軸列表</div>
+        <div id="timeline-list" class="timeline-list">
+          <div class="timeline-empty">尚無音高紀錄</div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/src/ui/sidepanel.ts"></script>
+  </body>
+</html>
