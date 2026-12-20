@@ -1,7 +1,8 @@
+import { TabAudioCapture } from '../audio/capture';
 import { frequencyToNoteInfo } from '../core/note';
 import { createEmptySession, emptyStats, formatCsv, updateStatsWithEntry } from '../core/session';
 import type { PitchDetectionResult, PitchLogEntry, PitchStats, TabPitchSession } from '../core/types';
-import type { ExtensionMessage } from '../extension/messages';
+import { isCapturableTabUrl, UNCAPTURABLE_TAB_MESSAGE, type ExtensionMessage } from '../extension/messages';
 import { PitchChart } from './chart';
 
 const statusBadge = document.getElementById('status-badge') as HTMLSpanElement;
@@ -24,7 +25,11 @@ const timelineListEl = document.getElementById('timeline-list') as HTMLDivElemen
 const chart = new PitchChart(document.getElementById('pitch-chart') as HTMLCanvasElement);
 
 let currentTabId: number | null = null;
+let activeTabUrl: string | undefined;
+let canTabCapture = false;
 let session: TabPitchSession = createEmptySession(0);
+const externalCapture = new TabAudioCapture();
+let externalCaptureTabId: number | null = null;
 
 function isExtensionContext(): boolean {
   return typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
@@ -136,21 +141,32 @@ function exportCsv(): void {
   URL.revokeObjectURL(url);
 }
 
-async function resolveActiveTabId(): Promise<number | null> {
-  if (!isExtensionContext()) return 1;
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  return tab?.id ?? null;
+function stopExternalCapture(): void {
+  externalCapture.stop();
+  const prevTabId = externalCaptureTabId;
+  externalCaptureTabId = null;
+  if (prevTabId !== null) {
+    void chrome.runtime.sendMessage({ type: 'STOP_CAPTURE', tabId: prevTabId } satisfies ExtensionMessage);
+  }
 }
 
-async function syncFromBackground(tabId: number): Promise<void> {
+async function resolveActiveTab(): Promise<{ id: number; url?: string } | null> {
+  if (!isExtensionContext()) return { id: 1 };
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab?.id !== undefined ? { id: tab.id, url: tab.url } : null;
+}
+
+async function syncFromBackground(tabId: number, url?: string): Promise<void> {
   currentTabId = tabId;
+  activeTabUrl = url;
   const response = (await chrome.runtime.sendMessage({
     type: 'GET_STATE',
     tabId,
-  } satisfies ExtensionMessage)) as { session: TabPitchSession } | undefined;
+  } satisfies ExtensionMessage)) as { session: TabPitchSession; canTabCapture?: boolean } | undefined;
 
-  if (response?.session) {
+  if (response?.session && currentTabId === tabId) {
     session = response.session;
+    canTabCapture = Boolean(response.canTabCapture);
     renderAll();
   }
 }
@@ -163,8 +179,95 @@ btnToggle.addEventListener('click', () => {
     return;
   }
   if (currentTabId === null) return;
-  const type = session.isCapturing ? 'STOP_CAPTURE' : 'START_CAPTURE';
-  void chrome.runtime.sendMessage({ type, tabId: currentTabId } satisfies ExtensionMessage);
+
+  if (session.isCapturing) {
+    if (externalCaptureTabId === currentTabId) {
+      stopExternalCapture();
+    } else {
+      void chrome.runtime.sendMessage({ type: 'STOP_CAPTURE', tabId: currentTabId } satisfies ExtensionMessage);
+    }
+    return;
+  }
+
+  if (!isCapturableTabUrl(activeTabUrl)) {
+    showError(UNCAPTURABLE_TAB_MESSAGE);
+    return;
+  }
+
+  if (canTabCapture) {
+    void chrome.runtime.sendMessage({ type: 'START_CAPTURE', tabId: currentTabId } satisfies ExtensionMessage);
+    return;
+  }
+
+  const targetTabId = currentTabId;
+  // Must be invoked synchronously inside the click handler to keep user activation.
+  void navigator.mediaDevices
+    .getDisplayMedia({ video: true, audio: true })
+    .then(async (stream) => {
+      for (const track of stream.getVideoTracks()) {
+        track.stop();
+      }
+      const audioTracks = stream.getAudioTracks();
+      if (audioTracks.length === 0) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        showError('未取得音訊，請在分享視窗勾選『分享分頁音訊』');
+        return;
+      }
+
+      if (currentTabId !== targetTabId) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+
+      if (externalCaptureTabId !== null && externalCaptureTabId !== targetTabId) {
+        stopExternalCapture();
+      }
+
+      externalCaptureTabId = targetTabId;
+      audioTracks[0].addEventListener('ended', () => {
+        if (externalCaptureTabId === targetTabId) {
+          stopExternalCapture();
+        }
+      });
+
+      await chrome.runtime.sendMessage({
+        type: 'START_EXTERNAL_CAPTURE',
+        tabId: targetTabId,
+      } satisfies ExtensionMessage);
+      await externalCapture.startWithStream(
+        stream,
+        {
+          onPitch: (pitch, timestamp) => {
+            if (externalCaptureTabId !== targetTabId) return;
+            void chrome.runtime
+              .sendMessage({
+                type: 'OFFSCREEN_PITCH',
+                tabId: targetTabId,
+                pitch,
+                timestamp,
+              } satisfies ExtensionMessage)
+              .catch(() => {});
+          },
+          onError: (err) => {
+            if (externalCaptureTabId === targetTabId) {
+              stopExternalCapture();
+            }
+            showError(err.message);
+          },
+        },
+        { passthroughToDestination: false },
+      );
+    })
+    .catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message) {
+        showError(`未取得分頁音訊授權：${message}`);
+      }
+    });
 });
 
 btnClear.addEventListener('click', () => {
@@ -184,12 +287,19 @@ btnExport.addEventListener('click', exportCsv);
 
 if (isExtensionContext()) {
   chrome.runtime.onMessage.addListener((message: ExtensionMessage) => {
-    if (message.type === 'STATE_SYNC' && message.session.tabId === currentTabId) {
-      session = message.session;
-      if (!session.isCapturing) {
-        renderCurrentPitch(null);
+    if (message.type === 'STATE_SYNC') {
+      if (message.session.tabId === externalCaptureTabId && !message.session.isCapturing) {
+        externalCapture.stop();
+        externalCaptureTabId = null;
       }
-      renderAll();
+      if (message.session.tabId === currentTabId) {
+        session = message.session;
+        canTabCapture = message.canTabCapture;
+        if (!session.isCapturing) {
+          renderCurrentPitch(null);
+        }
+        renderAll();
+      }
     } else if (message.type === 'PITCH_UPDATE' && message.tabId === currentTabId) {
       renderCurrentPitch(message.pitch);
       session.stats = message.stats;
@@ -211,13 +321,31 @@ if (isExtensionContext()) {
   });
 
   chrome.tabs.onActivated.addListener(({ tabId }) => {
+    if (externalCaptureTabId !== null && externalCaptureTabId !== tabId) {
+      stopExternalCapture();
+    }
+    showError(null);
     renderCurrentPitch(null);
     void syncFromBackground(tabId);
+    void chrome.tabs
+      .get(tabId)
+      .then((tab) => {
+        if (currentTabId === tabId) {
+          activeTabUrl = tab.url;
+        }
+      })
+      .catch(() => {});
   });
 
-  void resolveActiveTabId().then((tabId) => {
-    if (tabId !== null) {
-      void syncFromBackground(tabId);
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (tabId === currentTabId && changeInfo.url) {
+      activeTabUrl = changeInfo.url;
+    }
+  });
+
+  void resolveActiveTab().then((tab) => {
+    if (tab !== null) {
+      void syncFromBackground(tab.id, tab.url);
     }
   });
 } else {

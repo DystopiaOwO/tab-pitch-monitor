@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { TabAudioCapture } from '../src/audio/capture';
 import { computeStats, formatCsv, updateStatsWithEntry, emptyStats } from '../src/core/session';
 import { PitchStabilizer } from '../src/core/stabilizer';
 import type { PitchLogEntry } from '../src/core/types';
 import { detectPitchYin } from '../src/core/yin';
+import { isCapturableTabUrl } from '../src/extension/messages';
 
 function createSineWave(frequency: number, sampleRate: number, length: number, amplitude = 0.5): Float32Array {
   const buf = new Float32Array(length);
@@ -83,5 +85,83 @@ describe('Session stats and CSV export', () => {
     expect(lines[1]).toBe('2023-11-14T22:13:20.000Z,0.00,C3,48,130.81');
     expect(lines[2]).toBe('2023-11-14T22:13:20.500Z,0.50,B4,71,493.88');
     expect(lines[3]).toBe('2023-11-14T22:13:21.000Z,1.00,A4,69,440.00');
+  });
+});
+
+describe('isCapturableTabUrl', () => {
+  it.each([
+    'chrome://settings',
+    'edge://extensions',
+    'about:blank',
+    'chrome-extension://abcdef/sidepanel.html',
+    'https://chromewebstore.google.com/detail/example',
+    'https://chrome.google.com/webstore/detail/example',
+  ])('rejects restricted URL %s', (url) => {
+    expect(isCapturableTabUrl(url)).toBe(false);
+  });
+
+  it.each([
+    'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    'http://localhost:3000',
+    undefined,
+  ])('allows capturable URL %s', (url) => {
+    expect(isCapturableTabUrl(url)).toBe(true);
+  });
+});
+
+describe('TabAudioCapture.startWithStream', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function setupMockAudioEnv() {
+    const connect = vi.fn();
+    const close = vi.fn().mockResolvedValue(undefined);
+    const destination = { kind: 'destination' };
+    const analyser = { fftSize: 0, getFloatTimeDomainData: vi.fn() };
+    const source = { connect };
+    const trackStop = vi.fn();
+    const stream = { getTracks: () => [{ stop: trackStop }] } as unknown as MediaStream;
+
+    class MockAudioContext {
+      sampleRate = 48000;
+      destination = destination;
+      createMediaStreamSource = vi.fn(() => source);
+      createAnalyser = vi.fn(() => analyser);
+      close = close;
+    }
+
+    vi.stubGlobal('AudioContext', MockAudioContext);
+    vi.stubGlobal('window', {
+      setInterval: vi.fn(() => 1),
+      clearInterval: vi.fn(),
+    });
+
+    return { connect, close, destination, analyser, trackStop, stream };
+  }
+
+  it('does not connect to destination when passthroughToDestination is false', async () => {
+    const env = setupMockAudioEnv();
+    const capture = new TabAudioCapture();
+    await capture.startWithStream(env.stream, { onPitch: vi.fn() }, { passthroughToDestination: false });
+
+    expect(env.connect).toHaveBeenCalledTimes(1);
+    expect(env.connect).toHaveBeenCalledWith(env.analyser);
+    expect(env.connect).not.toHaveBeenCalledWith(env.destination);
+
+    capture.stop();
+    expect(env.trackStop).toHaveBeenCalledTimes(1);
+    expect(env.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('connects to destination by default', async () => {
+    const env = setupMockAudioEnv();
+    const capture = new TabAudioCapture();
+    await capture.startWithStream(env.stream, { onPitch: vi.fn() });
+
+    expect(env.connect).toHaveBeenCalledWith(env.analyser);
+    expect(env.connect).toHaveBeenCalledWith(env.destination);
+
+    capture.stop();
   });
 });
