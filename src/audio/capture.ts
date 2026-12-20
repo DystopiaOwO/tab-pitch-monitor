@@ -71,7 +71,24 @@ export class TabAudioCapture {
     const analyser = this.audioContext.createAnalyser();
     analyser.fftSize = 4096;
 
-    source.connect(analyser);
+    if (typeof this.audioContext.createBiquadFilter === 'function') {
+      const highPass = this.audioContext.createBiquadFilter();
+      highPass.type = 'highpass';
+      highPass.frequency.value = 90;
+      highPass.Q.value = 0.707;
+
+      const lowPass = this.audioContext.createBiquadFilter();
+      lowPass.type = 'lowpass';
+      lowPass.frequency.value = 1300;
+      lowPass.Q.value = 0.707;
+
+      source.connect(highPass);
+      highPass.connect(lowPass);
+      lowPass.connect(analyser);
+    } else {
+      source.connect(analyser);
+    }
+
     if (passthroughToDestination) {
       // Keep tabCapture audio audible; skip for getDisplayMedia to avoid echo.
       source.connect(this.audioContext.destination);
@@ -82,10 +99,12 @@ export class TabAudioCapture {
 
     this.timerId = window.setInterval(() => {
       analyser.getFloatTimeDomainData(buffer);
-      const raw = detectPitchYin(buffer, sampleRate);
+      const raw = detectPitchYin(buffer, sampleRate, {
+        isSustaining: this.stabilizer.isTracking,
+      });
       const stabilized = this.stabilizer.push(raw);
       callbacks.onPitch(stabilized, Date.now());
-    }, 50);
+    }, 40);
   }
 
   stop(): void {
