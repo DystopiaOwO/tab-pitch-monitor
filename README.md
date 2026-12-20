@@ -9,11 +9,21 @@ Chrome Manifest V3 extension for real-time tab audio pitch detection, scrolling 
 - **Real-time Side Panel pitch detection**: Opens in the Chrome Side Panel when clicking the extension icon, capturing tab audio inside an offscreen document (`offscreen.html`) with the YIN algorithm (`50 Hz – 2000 Hz`, `fftSize = 4096`, sampled every `50 ms`) and a short-time stabilizer (`2` consecutive frames, max `1` semitone jump, `clarity >= 0.7`) to suppress single-frame noise spikes.
 - **Current & recorded pitch display**: Shows the live note, frequency (`Hz`), and deviation (`cents`), alongside session statistics for highest note, lowest note, and total recorded entry count (logged at least `100 ms` apart, up to `5000` entries per tab), plus a recent timeline list (latest `100` entries).
 - **Canvas scrolling pitch curve**: Renders a real-time pitch curve on a `C2 – C6` scale (MIDI `36 – 84`, reference lines at `C2`, `C3`, `C4`, `C5`, `C6`) with a rolling `30`-second window. Gaps longer than `0.6 s` break the line cleanly, and the latest sample is highlighted.
-- **Audio pass-through (no mute)**: Routes the captured `MediaStreamAudioSourceNode` to both the `AnalyserNode` and `AudioContext.destination`, so the original tab remains audible while monitoring.
+- **Genre filter presets & live tuning**: Includes 5 built-in presets (`pop-cover`, `acoustic-cover`, `vocal-male`, `vocal-female`, `instrument-solo`) plus collapsible custom fine-tune sliders (`centerExtract`, high-pass/low-pass cutoffs, mid-cut, YIN/RMS/clarity thresholds, and missed-frame tolerance). Changes hot-switch during active monitoring without restarting capture and persist in `chrome.storage.local`.
+- **Automatic `getDisplayMedia` fallback**: Uses `tabCapture` when the active tab has been granted `activeTab` access; otherwise falls back to `getDisplayMedia({ video: true, audio: true })` (discarding video tracks immediately and disabling destination pass-through to prevent echo) with clear guidance on restricted browser/store URLs.
+- **Audio pass-through (no mute)**: Routes the captured `MediaStreamAudioSourceNode` to both the `AnalyserNode` and `AudioContext.destination` when using `tabCapture`, so the original tab remains audible while monitoring.
 - **Per-tab session storage & auto-cleanup**: Persists state and entries per tab in `chrome.storage.session` (`pitch_session_<tabId>`). When a tab is closed (`chrome.tabs.onRemoved`), capture stops (if active for that tab) and its session data is automatically removed from memory and storage.
 - **One-click CSV export**: Exports recorded pitch entries for the active tab to a downloadable CSV file (`pitch-log-tab-<tabId>-<timestamp>.csv`).
 
-## Installation (Load Unpacked in Chrome)
+## Installation
+
+### Option 1: Download from GitHub Releases (No Dev Tools Required)
+
+1. Download the latest `tab-pitch-monitor-v*.zip` from [GitHub Releases](https://github.com/DystopiaOwO/tab-pitch-monitor/releases/latest) and extract it (make sure `manifest.json` is directly inside the extracted folder).
+2. Open `chrome://extensions` in Chrome and enable **Developer mode** in the top-right corner.
+3. Click **Load unpacked** and select the extracted folder.
+
+### Option 2: Build from Source
 
 Prerequisites: Node.js and [pnpm](https://pnpm.io/).
 
