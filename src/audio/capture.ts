@@ -101,7 +101,6 @@ export class TabAudioCapture {
       analyser.getFloatTimeDomainData(buffer);
       const raw = detectPitchYin(buffer, sampleRate, {
         isSustaining: this.stabilizer.isTracking,
-        previousFreq: this.stabilizer.lastFrequency ?? undefined,
       });
       const stabilized = this.stabilizer.push(raw);
       callbacks.onPitch(stabilized, Date.now());

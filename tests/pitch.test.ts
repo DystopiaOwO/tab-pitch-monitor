@@ -101,19 +101,23 @@ describe('YIN pitch detection', () => {
     expect(Math.abs(result!.frequency - 293.66)).toBeLessThan(8.0);
   });
 
-  it('allows real upward octave jump even when previousFreq is set', () => {
-    const a5 = createSineWave(880, sampleRate, bufferSize);
-    const result = detectPitchYin(a5, sampleRate, { isSustaining: true, previousFreq: 440 });
-    expect(result).not.toBeNull();
-    expect(result!.note).toBe('A5');
-    expect(Math.abs(result!.frequency - 880)).toBeLessThan(1.5);
-  });
+  it('switches from A4 to A5 after two consecutive frames in YIN + stabilizer loop', () => {
+    const stabilizer = new PitchStabilizer({ minConsecutive: 2 });
+    const a4Wave = createSineWave(440, sampleRate, bufferSize);
+    const a5Wave = createSineWave(880, sampleRate, bufferSize);
+    const step = (buf: Float32Array) =>
+      stabilizer.push(detectPitchYin(buf, sampleRate, { isSustaining: stabilizer.isTracking }));
 
-  it('does not pull clear noisy upward octave down to previousFreq', () => {
-    const noisyA5 = addDeterministicNoise(createSineWave(880, sampleRate, bufferSize, 0.35), 0.1);
-    const result = detectPitchYin(noisyA5, sampleRate, { isSustaining: true, previousFreq: 440 });
-    expect(result).not.toBeNull();
-    expect(result!.note).toBe('A5');
+    expect(step(a4Wave)).toBeNull();
+    expect(step(a4Wave)?.note).toBe('A4');
+    expect(stabilizer.isTracking).toBe(true);
+
+    // First A5 frame is held back for confirmation; second switches cleanly to A5
+    expect(step(a5Wave)).toBeNull();
+    const switched = step(a5Wave);
+    expect(switched).not.toBeNull();
+    expect(switched!.note).toBe('A5');
+    expect(Math.abs(switched!.frequency - 880)).toBeLessThan(1.5);
   });
 });
 
