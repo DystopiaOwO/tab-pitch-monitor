@@ -7,6 +7,9 @@ let activeTabId: number | null = null;
 chrome.runtime.onMessage.addListener((message: ExtensionMessage) => {
   if (message.type === 'OFFSCREEN_START') {
     activeTabId = message.tabId;
+    if (message.filterProfile) {
+      capture.updateProfile(message.filterProfile);
+    }
     void capture.start(message.streamId, {
       onPitch: (pitch, timestamp) => {
         if (activeTabId === null) return;
@@ -32,6 +35,8 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage) => {
           .catch(() => {});
       },
     });
+  } else if (message.type === 'OFFSCREEN_SET_FILTER_PROFILE') {
+    capture.updateProfile(message.profile);
   } else if (message.type === 'OFFSCREEN_STOP') {
     activeTabId = null;
     capture.stop();

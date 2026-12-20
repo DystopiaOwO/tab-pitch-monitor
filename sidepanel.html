@@ -18,6 +18,47 @@
           <button id="btn-clear" type="button">清空</button>
           <button id="btn-export" type="button" disabled>匯出 CSV</button>
         </div>
+        <div class="filter-row">
+          <label class="filter-label" for="preset-select">音樂模式</label>
+          <select id="preset-select" class="preset-select">
+            <option value="pop-cover">流行 / 樂團 Cover</option>
+            <option value="acoustic-cover">吉他 / 鋼琴自彈自唱</option>
+            <option value="vocal-male">清唱 / 男聲</option>
+            <option value="vocal-female">清唱 / 女聲</option>
+            <option value="instrument-solo">純樂器獨奏</option>
+            <option value="custom">自訂微調</option>
+          </select>
+        </div>
+        <details id="filter-details" class="filter-details">
+          <summary>進階濾波微調</summary>
+          <div class="filter-grid">
+            <label class="filter-field" for="range-hp">
+              <span>高通 <strong id="val-hp">120 Hz</strong></span>
+              <input id="range-hp" type="range" min="40" max="400" step="5" value="120" />
+            </label>
+            <label class="filter-field" for="range-lp">
+              <span>低通 <strong id="val-lp">1200 Hz</strong></span>
+              <input id="range-lp" type="range" min="400" max="4000" step="50" value="1200" />
+            </label>
+            <label class="filter-field" for="range-midcut">
+              <span>中低頻抑制 (260Hz) <strong id="val-midcut">-3 dB</strong></span>
+              <input id="range-midcut" type="range" min="-12" max="0" step="0.5" value="-3" />
+            </label>
+            <label class="filter-field" for="range-yin">
+              <span>混音容錯 <strong id="val-yin">0.28</strong></span>
+              <input id="range-yin" type="range" min="0.08" max="0.45" step="0.01" value="0.28" />
+            </label>
+            <label class="filter-check" for="chk-steep-hp">
+              <input id="chk-steep-hp" type="checkbox" checked />
+              <span>加強切低頻（四階高通）</span>
+            </label>
+            <label class="filter-check" for="chk-center">
+              <input id="chk-center" type="checkbox" checked />
+              <span>立體聲中置強化</span>
+            </label>
+            <button id="btn-reset-filter" type="button">重設為預設</button>
+          </div>
+        </details>
       </header>
 
       <div id="error-banner" class="error-banner" hidden></div>

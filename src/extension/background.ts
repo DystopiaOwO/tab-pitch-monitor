@@ -1,3 +1,8 @@
+import {
+  FILTER_PROFILE_STORAGE_KEY,
+  sanitizeFilterProfile,
+  type AudioFilterProfile,
+} from '../core/filter-profile';
 import { createEmptySession, emptyStats, updateStatsWithEntry } from '../core/session';
 import type { PitchLogEntry, TabPitchSession } from '../core/types';
 import {
@@ -13,8 +18,28 @@ const LOG_MIN_INTERVAL_MS = 100;
 const sessions = new Map<number, TabPitchSession>();
 const lastLoggedAt = new Map<number, number>();
 const invokedTabIds = new Set<number>();
+let cachedFilterProfile: AudioFilterProfile | null = null;
 let capturingTabId: number | null = null;
 let capturingMode: 'offscreen' | 'external' | null = null;
+
+async function getFilterProfile(): Promise<AudioFilterProfile> {
+  if (cachedFilterProfile) {
+    return cachedFilterProfile;
+  }
+  const stored = await chrome.storage.local.get(FILTER_PROFILE_STORAGE_KEY);
+  cachedFilterProfile = sanitizeFilterProfile(stored[FILTER_PROFILE_STORAGE_KEY]);
+  return cachedFilterProfile;
+}
+
+async function setFilterProfile(raw: unknown): Promise<AudioFilterProfile> {
+  const profile = sanitizeFilterProfile(raw);
+  cachedFilterProfile = profile;
+  await chrome.storage.local.set({ [FILTER_PROFILE_STORAGE_KEY]: profile });
+  if (capturingMode === 'offscreen') {
+    broadcast({ type: 'OFFSCREEN_SET_FILTER_PROFILE', profile });
+  }
+  return profile;
+}
 
 function storageKey(tabId: number): string {
   return `pitch_session_${tabId}`;
@@ -59,8 +84,14 @@ async function ensureOffscreenDocument(): Promise<void> {
   });
 }
 
-function broadcastState(session: TabPitchSession): void {
-  broadcast({ type: 'STATE_SYNC', session, canTabCapture: invokedTabIds.has(session.tabId) });
+async function broadcastState(session: TabPitchSession): Promise<void> {
+  const filterProfile = await getFilterProfile();
+  broadcast({
+    type: 'STATE_SYNC',
+    session,
+    canTabCapture: invokedTabIds.has(session.tabId),
+    filterProfile,
+  });
 }
 
 async function stopCapture(tabId: number): Promise<void> {
@@ -76,7 +107,7 @@ async function stopCapture(tabId: number): Promise<void> {
   if (session.isCapturing) {
     session.isCapturing = false;
     await persistSession(session);
-    broadcastState(session);
+    await broadcastState(session);
   }
 }
 
@@ -107,6 +138,7 @@ async function startCapture(tabId: number): Promise<void> {
   try {
     await ensureOffscreenDocument();
     const streamId = await getTabMediaStreamId(tabId);
+    const filterProfile = await getFilterProfile();
     const session = await getSession(tabId);
     session.isCapturing = true;
     session.startedAt ??= Date.now();
@@ -114,8 +146,8 @@ async function startCapture(tabId: number): Promise<void> {
     capturingMode = 'offscreen';
     await persistSession(session);
 
-    broadcast({ type: 'OFFSCREEN_START', tabId, streamId });
-    broadcastState(session);
+    broadcast({ type: 'OFFSCREEN_START', tabId, streamId, filterProfile });
+    await broadcastState(session);
   } catch (err) {
     capturingTabId = null;
     capturingMode = null;
@@ -123,7 +155,7 @@ async function startCapture(tabId: number): Promise<void> {
     if (message.includes('not been invoked')) {
       invokedTabIds.delete(tabId);
       const session = await getSession(tabId);
-      broadcastState(session);
+      await broadcastState(session);
       broadcast({ type: 'CAPTURE_ERROR', tabId, error: TAB_NOT_INVOKED_MESSAGE });
       return;
     }
@@ -144,7 +176,7 @@ async function startExternalCapture(tabId: number): Promise<void> {
   capturingTabId = tabId;
   capturingMode = 'external';
   await persistSession(session);
-  broadcastState(session);
+  await broadcastState(session);
 }
 
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
@@ -197,16 +229,29 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
       session.startedAt = session.isCapturing ? Date.now() : null;
       lastLoggedAt.delete(message.tabId);
       await persistSession(session);
-      broadcastState(session);
+      await broadcastState(session);
       sendResponse({ ok: true });
     });
     return true;
   }
 
-  if (message.type === 'GET_STATE') {
-    void getSession(message.tabId).then((session) => {
-      sendResponse({ session, canTabCapture: invokedTabIds.has(message.tabId) });
+  if (message.type === 'SET_FILTER_PROFILE') {
+    void setFilterProfile(message.profile).then((filterProfile) => {
+      sendResponse({ ok: true, filterProfile });
     });
+    return true;
+  }
+
+  if (message.type === 'GET_STATE') {
+    void Promise.all([getSession(message.tabId), getFilterProfile()]).then(
+      ([session, filterProfile]) => {
+        sendResponse({
+          session,
+          canTabCapture: invokedTabIds.has(message.tabId),
+          filterProfile,
+        });
+      },
+    );
     return true;
   }
 

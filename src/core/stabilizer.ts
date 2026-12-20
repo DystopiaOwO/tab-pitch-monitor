@@ -13,12 +13,11 @@ const LARGE_JUMP_SEMITONES = 10;
  * Short-time pitch stabilizer to filter single-frame noise spikes.
  */
 export class PitchStabilizer {
-  private readonly minConsecutive: number;
-  private readonly maxSemitoneJump: number;
-  private readonly minClarity: number;
-  private readonly maxMissedFrames: number;
+  private minConsecutive: number;
+  private maxSemitoneJump: number;
+  private minClarity: number;
+  private maxMissedFrames: number;
   private candidateMidi: number | null = null;
-  private _lastFrequency: number | null = null;
   private streak = 0;
   private missedFrames = 0;
   private pendingJumpMidi: number | null = null;
@@ -35,8 +34,11 @@ export class PitchStabilizer {
     return this.candidateMidi !== null && this.streak >= this.minConsecutive;
   }
 
-  get lastFrequency(): number | null {
-    return this._lastFrequency;
+  updateOptions(options: Partial<StabilizerOptions>): void {
+    if (options.minConsecutive !== undefined) this.minConsecutive = options.minConsecutive;
+    if (options.maxSemitoneJump !== undefined) this.maxSemitoneJump = options.maxSemitoneJump;
+    if (options.minClarity !== undefined) this.minClarity = options.minClarity;
+    if (options.maxMissedFrames !== undefined) this.maxMissedFrames = options.maxMissedFrames;
   }
 
   push(result: PitchDetectionResult | null): PitchDetectionResult | null {
@@ -55,7 +57,6 @@ export class PitchStabilizer {
 
     if (this.candidateMidi === null) {
       this.candidateMidi = result.midi;
-      this._lastFrequency = result.frequency;
       this.streak = 1;
       this.pendingJumpMidi = null;
       this.pendingJumpStreak = 0;
@@ -65,7 +66,6 @@ export class PitchStabilizer {
     const jump = Math.abs(result.midi - this.candidateMidi);
     if (jump <= this.maxSemitoneJump) {
       this.candidateMidi = result.midi;
-      this._lastFrequency = result.frequency;
       this.streak++;
       this.pendingJumpMidi = null;
       this.pendingJumpStreak = 0;
@@ -81,7 +81,6 @@ export class PitchStabilizer {
         this.pendingJumpMidi = result.midi;
         if (this.pendingJumpStreak >= 2) {
           this.candidateMidi = result.midi;
-          this._lastFrequency = result.frequency;
           this.streak = this.pendingJumpStreak;
           this.pendingJumpMidi = null;
           this.pendingJumpStreak = 0;
@@ -97,14 +96,12 @@ export class PitchStabilizer {
     this.pendingJumpMidi = null;
     this.pendingJumpStreak = 0;
     this.candidateMidi = result.midi;
-    this._lastFrequency = result.frequency;
     this.streak = 1;
     return this.streak >= this.minConsecutive ? result : null;
   }
 
   reset(): void {
     this.candidateMidi = null;
-    this._lastFrequency = null;
     this.streak = 0;
     this.missedFrames = 0;
     this.pendingJumpMidi = null;
