@@ -9,11 +9,21 @@
 - **Side Panel 即時音高偵測**：點擊工具列圖示即可開啟 Chrome 側邊欄，透過 Offscreen Document（`offscreen.html`）搭配 YIN 演算法（`50 Hz – 2000 Hz`、`fftSize = 4096`，每 `50 ms` 取樣一次）進行音高偵測，並以短時穩定化器（連續 `2` 幀、最大跳動 `1` 半音、`clarity >= 0.7`）過濾單幀雜訊。
 - **當前／記錄雙音高顯示與統計**：即時顯示當前音名、頻率（`Hz`）與音分偏移（`cents`），並統計最高音、最低音與紀錄筆數（每筆間隔至少 `100 ms`，單一分頁最多保留 `5000` 筆），同時於時間軸列表顯示最近 `100` 筆紀錄。
 - **Canvas 即時捲動曲線**：使用 `C2 – C6` 音域刻度（MIDI `36 – 84`，參考線標示 `C2`、`C3`、`C4`、`C5`、`C6`）繪製最近 `30` 秒的捲動音高曲線；間隔超過 `0.6 s` 時自動斷開線段，並標示最新一點。
-- **原分頁聲音直通不靜音**：將擷取的 `MediaStreamAudioSourceNode` 同時連接至 `AnalyserNode` 與 `AudioContext.destination`，監聽期間原分頁仍會正常播放聲音。
+- **音樂類型濾波 Preset 與自訂微調**：內建 5 組情境 Preset（流行／樂團 Cover、吉他／鋼琴自彈自唱、清唱／男聲、清唱／女聲、純樂器獨奏）與可折疊進階微調滑桿（人聲中置提取、高通／低通截止頻率、中頻衰減、YIN／RMS／clarity 門檻與容錯幀數）。監聽中可熱切換並即時生效，設定自動保存於 `chrome.storage.local`。
+- **`getDisplayMedia` 自動備援**：若目前分頁已取得 `activeTab` 授權則直接走 `tabCapture`；否則自動改用 `getDisplayMedia({ video: true, audio: true })` 擷取分頁音訊（立即停止視訊軌道，且不直通輸出至喇叭以避免回音），並對受限的瀏覽器／商店頁面提供明確引導。
+- **原分頁聲音直通不靜音**：透過 `tabCapture` 監聽時，將擷取的 `MediaStreamAudioSourceNode` 同時連接至 `AnalyserNode` 與 `AudioContext.destination`，監聽期間原分頁仍會正常播放聲音。
 - **分頁關閉自動清除暫存**：各分頁狀態與紀錄存放在 `chrome.storage.session`（`pitch_session_<tabId>`），當分頁關閉（`chrome.tabs.onRemoved`）時會停止該分頁擷取（若監聽中），並自動清除記憶體與暫存中的資料。
 - **一鍵匯出 CSV**：將當前分頁已記錄的音高資料匯出為可下載的 CSV 檔案（`pitch-log-tab-<tabId>-<timestamp>.csv`）。
 
 ## 快速安裝與 Chrome 載入步驟
+
+### 方式一：從 GitHub Releases 下載 ZIP 安裝（免開發環境）
+
+1. 前往 [GitHub Releases](https://github.com/DystopiaOwO/tab-pitch-monitor/releases/latest) 下載最新的 `tab-pitch-monitor-v*.zip` 並解壓縮（確認 `manifest.json` 位於解壓縮資料夾根目錄）。
+2. 在 Chrome 開啟 `chrome://extensions`，並開啟右上角的「**開發人員模式**」。
+3. 點擊「**載入未封裝項目**」，選擇剛解壓縮的資料夾即可使用。
+
+### 方式二：從原始碼建置
 
 事前需求：Node.js 與 [pnpm](https://pnpm.io/)。
 
