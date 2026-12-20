@@ -1,3 +1,4 @@
+import type { AudioFilterProfile } from '../core/filter-profile';
 import type { PitchDetectionResult, PitchLogEntry, PitchStats, TabPitchSession } from '../core/types';
 
 export const UNCAPTURABLE_TAB_MESSAGE = 'Chrome 內建頁面無法擷取聲音，請切換到有聲音的一般網頁分頁';
@@ -25,7 +26,9 @@ export type ExtensionMessage =
   | { type: 'STOP_CAPTURE'; tabId: number }
   | { type: 'CLEAR_LOG'; tabId: number }
   | { type: 'GET_STATE'; tabId: number }
-  | { type: 'OFFSCREEN_START'; tabId: number; streamId: string }
+  | { type: 'SET_FILTER_PROFILE'; profile: AudioFilterProfile }
+  | { type: 'OFFSCREEN_START'; tabId: number; streamId: string; filterProfile?: AudioFilterProfile }
+  | { type: 'OFFSCREEN_SET_FILTER_PROFILE'; profile: AudioFilterProfile }
   | { type: 'OFFSCREEN_STOP' }
   | { type: 'OFFSCREEN_PITCH'; tabId: number; pitch: PitchDetectionResult | null; timestamp: number }
   | { type: 'OFFSCREEN_ERROR'; tabId: number; error: string }
@@ -36,5 +39,5 @@ export type ExtensionMessage =
       entry: PitchLogEntry | null;
       stats: PitchStats;
     }
-  | { type: 'STATE_SYNC'; session: TabPitchSession; canTabCapture: boolean }
+  | { type: 'STATE_SYNC'; session: TabPitchSession; canTabCapture: boolean; filterProfile: AudioFilterProfile }
   | { type: 'CAPTURE_ERROR'; tabId: number; error: string };

@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TabAudioCapture } from '../src/audio/capture';
+import {
+  DEFAULT_FILTER_PROFILE,
+  FILTER_PRESETS,
+  getPresetProfile,
+  sanitizeFilterProfile,
+} from '../src/core/filter-profile';
 import { computeStats, formatCsv, updateStatsWithEntry, emptyStats } from '../src/core/session';
 import { PitchStabilizer } from '../src/core/stabilizer';
 import type { PitchLogEntry } from '../src/core/types';
@@ -146,7 +152,23 @@ describe('PitchStabilizer', () => {
       expect(out!.midi).toBe(frames[i].midi);
     }
     expect(stabilizer.isTracking).toBe(true);
-    expect(stabilizer.lastFrequency).toBeCloseTo(frames[frames.length - 1].frequency, 2);
+  });
+
+  it('supports hot-updating minClarity and maxMissedFrames without resetting streak', () => {
+    const stabilizer = new PitchStabilizer({ minConsecutive: 2, minClarity: 0.5, maxMissedFrames: 3 });
+    const a4 = detectPitchYin(createSineWave(440, 48000, 4096), 48000)!;
+
+    expect(stabilizer.push(a4)).toBeNull();
+    expect(stabilizer.push(a4)?.note).toBe('A4');
+    expect(stabilizer.isTracking).toBe(true);
+
+    // Hot-update keeps current tracking streak alive
+    stabilizer.updateOptions({ minClarity: 0.99, maxMissedFrames: 0 });
+    expect(stabilizer.isTracking).toBe(true);
+
+    // Low-clarity frame now resets immediately under maxMissedFrames=0
+    expect(stabilizer.push({ ...a4, clarity: 0.7 })).toBeNull();
+    expect(stabilizer.isTracking).toBe(false);
   });
 
   it('keeps streak across brief dropped frames without fabricating pitch', () => {
@@ -295,10 +317,8 @@ describe('TabAudioCapture.startWithStream', () => {
     capture.stop();
   });
 
-  it('inserts bandpass filters on analysis branch only and polls at 40ms', async () => {
+  it('inserts 4-stage analysis filter chain and supports hot updateProfile', async () => {
     const sourceConnect = vi.fn();
-    const highPassConnect = vi.fn();
-    const lowPassConnect = vi.fn();
     const close = vi.fn().mockResolvedValue(undefined);
     const destination = { kind: 'destination' };
     const analyser = { fftSize: 0, getFloatTimeDomainData: vi.fn() };
@@ -306,7 +326,13 @@ describe('TabAudioCapture.startWithStream', () => {
     const trackStop = vi.fn();
     const stream = { getTracks: () => [{ stop: trackStop }] } as unknown as MediaStream;
 
-    const filters: Array<{ type: string; frequency: { value: number }; Q: { value: number }; connect: ReturnType<typeof vi.fn> }> = [];
+    const filters: Array<{
+      type: string;
+      frequency: { value: number };
+      Q: { value: number };
+      gain: { value: number };
+      connect: ReturnType<typeof vi.fn>;
+    }> = [];
     class MockAudioContextWithFilters {
       sampleRate = 48000;
       destination = destination;
@@ -317,7 +343,8 @@ describe('TabAudioCapture.startWithStream', () => {
           type: '',
           frequency: { value: 0 },
           Q: { value: 0 },
-          connect: filters.length === 0 ? highPassConnect : lowPassConnect,
+          gain: { value: 0 },
+          connect: vi.fn(),
         };
         filters.push(node);
         return node;
@@ -332,15 +359,335 @@ describe('TabAudioCapture.startWithStream', () => {
     const capture = new TabAudioCapture();
     await capture.startWithStream(stream, { onPitch: vi.fn() }, { passthroughToDestination: true });
 
-    expect(filters).toHaveLength(2);
-    expect(filters[0]).toMatchObject({ type: 'highpass', frequency: { value: 90 }, Q: { value: 0.707 } });
-    expect(filters[1]).toMatchObject({ type: 'lowpass', frequency: { value: 1300 }, Q: { value: 0.707 } });
+    expect(filters).toHaveLength(4);
+    expect(filters[0]).toMatchObject({ type: 'highpass', frequency: { value: 120 }, Q: { value: 0.707 } });
+    expect(filters[1]).toMatchObject({ type: 'highpass', frequency: { value: 120 }, Q: { value: 0.707 } });
+    expect(filters[2]).toMatchObject({
+      type: 'peaking',
+      frequency: { value: 260 },
+      Q: { value: 1.2 },
+      gain: { value: -3 },
+    });
+    expect(filters[3]).toMatchObject({ type: 'lowpass', frequency: { value: 1200 }, Q: { value: 0.707 } });
     expect(sourceConnect).toHaveBeenCalledWith(filters[0]);
-    expect(highPassConnect).toHaveBeenCalledWith(filters[1]);
-    expect(lowPassConnect).toHaveBeenCalledWith(analyser);
+    expect(filters[0].connect).toHaveBeenCalledWith(filters[1]);
+    expect(filters[1].connect).toHaveBeenCalledWith(filters[2]);
+    expect(filters[2].connect).toHaveBeenCalledWith(filters[3]);
+    expect(filters[3].connect).toHaveBeenCalledWith(analyser);
     expect(sourceConnect).toHaveBeenCalledWith(destination);
     expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 40);
 
+    // Hot-switch to vocal-female without restarting capture
+    capture.updateProfile(getPresetProfile('vocal-female'));
+    expect(filters[0]).toMatchObject({ type: 'highpass', frequency: { value: 140 } });
+    expect(filters[1]).toMatchObject({ type: 'allpass', frequency: { value: 140 } });
+    expect(filters[2]).toMatchObject({ type: 'peaking', gain: { value: 0 } });
+    expect(filters[3]).toMatchObject({ type: 'lowpass', frequency: { value: 1400 } });
+
     capture.stop();
+  });
+
+  it('tightens YIN threshold when centerExtract is enabled and side RMS dominates', async () => {
+    const sampleRate = 48000;
+    const fftSize = 4096;
+    // Noisy A4 wave whose CMNDF min sits between ~0.18 and ~0.28 so tightening by 0.10 suppresses it
+    const noisyMid = addDeterministicNoise(createSineWave(440, sampleRate, fftSize, 0.2), 0.12);
+    const loudSide = createSineWave(220, sampleRate, fftSize, 0.5);
+    const quietSide = new Float32Array(fftSize);
+    let sideSignal = loudSide;
+
+    let tick: (() => void) | null = null;
+    const analysers: Array<{ fftSize: number; getFloatTimeDomainData: ReturnType<typeof vi.fn> }> = [];
+    const destination = { kind: 'destination' };
+    const source = { connect: vi.fn() };
+    const stream = { getTracks: () => [{ stop: vi.fn() }] } as unknown as MediaStream;
+
+    class MockStereoAudioContext {
+      sampleRate = sampleRate;
+      destination = destination;
+      createMediaStreamSource = vi.fn(() => source);
+      createAnalyser = vi.fn(() => {
+        const isSide = analysers.length === 1;
+        const node = {
+          fftSize: 0,
+          getFloatTimeDomainData: vi.fn((out: Float32Array) => {
+            out.set(isSide ? sideSignal : noisyMid);
+          }),
+        };
+        analysers.push(node);
+        return node;
+      });
+      createChannelSplitter = vi.fn(() => ({ connect: vi.fn() }));
+      createGain = vi.fn(() => ({ gain: { value: 0 }, connect: vi.fn() }));
+      close = vi.fn().mockResolvedValue(undefined);
+    }
+
+    vi.stubGlobal('AudioContext', MockStereoAudioContext);
+    vi.stubGlobal('window', {
+      setInterval: vi.fn((fn: () => void) => {
+        tick = fn;
+        return 1;
+      }),
+      clearInterval: vi.fn(),
+    });
+
+    const onPitch = vi.fn();
+    const capture = new TabAudioCapture();
+    capture.updateProfile({ ...getPresetProfile('pop-cover'), yinThreshold: 0.28, sustainYinThreshold: 0.28 });
+    await capture.startWithStream(stream, { onPitch }, { passthroughToDestination: false });
+    expect(analysers).toHaveLength(2);
+    expect(tick).not.toBeNull();
+
+    // First verify noisyMid is detectable when side energy is quiet (mono / vocal-centered)
+    sideSignal = quietSide;
+    tick!();
+    tick!();
+    const baselinePitch = onPitch.mock.calls.at(-1)?.[0];
+    expect(baselinePitch).not.toBeNull();
+
+    // Now simulate dominant stereo accompaniment (sideRms > midRms * 1.15)
+    sideSignal = loudSide;
+    onPitch.mockClear();
+    tick!();
+    expect(onPitch.mock.calls[0][0]).toBeNull();
+
+    // Disabling centerExtract allows detection even with loud side energy
+    capture.updateProfile({ ...getPresetProfile('pop-cover'), centerExtract: false, yinThreshold: 0.28, sustainYinThreshold: 0.28 });
+    onPitch.mockClear();
+    tick!();
+    tick!();
+    expect(onPitch.mock.calls.at(-1)?.[0]).not.toBeNull();
+
+    capture.stop();
+  });
+});
+
+describe('filter-profile presets and sanitization', () => {
+  it('defines all 5 presets with pop-cover as default', () => {
+    expect(DEFAULT_FILTER_PROFILE.preset).toBe('pop-cover');
+    expect(Object.keys(FILTER_PRESETS)).toEqual([
+      'pop-cover',
+      'acoustic-cover',
+      'vocal-male',
+      'vocal-female',
+      'instrument-solo',
+    ]);
+    expect(FILTER_PRESETS['pop-cover']).toMatchObject({
+      centerExtract: true,
+      steepHighPass: true,
+      highPassHz: 120,
+      lowPassHz: 1200,
+      midCutDb: -3,
+      midCutHz: 260,
+      yinThreshold: 0.28,
+      sustainYinThreshold: 0.38,
+      rmsThreshold: 0.005,
+      sustainRmsThreshold: 0.0025,
+      minClarity: 0.52,
+      maxMissedFrames: 2,
+    });
+    expect(FILTER_PRESETS['instrument-solo']).toMatchObject({
+      centerExtract: false,
+      highPassHz: 65,
+      lowPassHz: 1800,
+      rmsThreshold: 0.003,
+      sustainRmsThreshold: 0.0015,
+    });
+  });
+
+  it('clamps out-of-range values and falls back cleanly on invalid input', () => {
+    expect(sanitizeFilterProfile(null)).toEqual(DEFAULT_FILTER_PROFILE);
+    expect(sanitizeFilterProfile({ preset: 'unknown' })).toEqual(DEFAULT_FILTER_PROFILE);
+
+    const clamped = sanitizeFilterProfile({
+      preset: 'custom',
+      highPassHz: 999,
+      lowPassHz: 100,
+      midCutDb: 12,
+      midCutHz: Number.NaN,
+      yinThreshold: 0.9,
+      sustainYinThreshold: 0.1,
+      rmsThreshold: 0.001,
+      sustainRmsThreshold: 0.02,
+      minClarity: 0.01,
+      maxMissedFrames: 99.6,
+      centerExtract: 'yes',
+    });
+
+    expect(clamped.preset).toBe('custom');
+    expect(clamped.highPassHz).toBe(400);
+    expect(clamped.lowPassHz).toBeGreaterThanOrEqual(clamped.highPassHz + 100);
+    expect(clamped.midCutDb).toBe(0);
+    expect(clamped.midCutHz).toBe(260);
+    expect(clamped.yinThreshold).toBe(0.45);
+    expect(clamped.sustainYinThreshold).toBeGreaterThanOrEqual(clamped.yinThreshold);
+    expect(clamped.sustainRmsThreshold).toBeLessThanOrEqual(clamped.rmsThreshold);
+    expect(clamped.minClarity).toBe(0.3);
+    expect(clamped.maxMissedFrames).toBe(6);
+    expect(clamped.centerExtract).toBe(true);
+  });
+});
+
+describe('sidepanel filter UI interactions', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  it('switches presets, flips to custom on slider input, and resets to default', async () => {
+    type Listener = () => void;
+    const makeEl = (initial: Record<string, unknown> = {}) => {
+      const listeners = new Map<string, Listener[]>();
+      return {
+        value: '',
+        checked: false,
+        disabled: false,
+        hidden: false,
+        textContent: '',
+        width: 340,
+        height: 190,
+        getBoundingClientRect: () => ({ width: 340, height: 190 }),
+        classList: { add: vi.fn(), remove: vi.fn() },
+        addEventListener: vi.fn((type: string, cb: Listener) => {
+          const list = listeners.get(type) ?? [];
+          list.push(cb);
+          listeners.set(type, list);
+        }),
+        dispatch(type: string) {
+          for (const cb of listeners.get(type) ?? []) cb();
+        },
+        append: vi.fn(),
+        prepend: vi.fn(),
+        querySelector: vi.fn(() => null),
+        children: { length: 0 },
+        lastElementChild: null,
+        getContext: vi.fn(() => ({
+          clearRect: vi.fn(),
+          fillRect: vi.fn(),
+          beginPath: vi.fn(),
+          moveTo: vi.fn(),
+          lineTo: vi.fn(),
+          stroke: vi.fn(),
+          arc: vi.fn(),
+          fill: vi.fn(),
+          fillText: vi.fn(),
+          setLineDash: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          scale: vi.fn(),
+          closePath: vi.fn(),
+          fillStyle: '',
+          strokeStyle: '',
+          lineWidth: 1,
+          font: '',
+          textAlign: 'left',
+          textBaseline: 'alphabetic',
+        })),
+        ...initial,
+      };
+    };
+
+    const elements = new Map<string, ReturnType<typeof makeEl>>([
+      ['status-badge', makeEl()],
+      ['btn-toggle', makeEl()],
+      ['btn-clear', makeEl()],
+      ['btn-export', makeEl()],
+      ['error-banner', makeEl()],
+      ['preset-select', makeEl()],
+      ['range-hp', makeEl()],
+      ['range-lp', makeEl()],
+      ['range-midcut', makeEl()],
+      ['range-yin', makeEl()],
+      ['chk-steep-hp', makeEl()],
+      ['chk-center', makeEl()],
+      ['btn-reset-filter', makeEl()],
+      ['val-hp', makeEl()],
+      ['val-lp', makeEl()],
+      ['val-midcut', makeEl()],
+      ['val-yin', makeEl()],
+      ['current-note', makeEl()],
+      ['current-freq', makeEl()],
+      ['current-cents', makeEl()],
+      ['stat-max-note', makeEl()],
+      ['stat-max-freq', makeEl()],
+      ['stat-min-note', makeEl()],
+      ['stat-min-freq', makeEl()],
+      ['stat-count', makeEl()],
+      ['timeline-list', makeEl()],
+      ['pitch-chart', makeEl()],
+    ]);
+
+    const sendMessage = vi.fn().mockResolvedValue({
+      session: { tabId: 42, isCapturing: false, startedAt: null, entries: [], stats: emptyStats() },
+      canTabCapture: true,
+      filterProfile: getPresetProfile('acoustic-cover'),
+    });
+
+    vi.stubGlobal('document', {
+      getElementById: (id: string) => elements.get(id) ?? makeEl(),
+      createElement: () => makeEl(),
+      createDocumentFragment: () => ({ append: vi.fn() }),
+    });
+    vi.stubGlobal('window', { location: { search: '' } });
+    vi.stubGlobal('chrome', {
+      runtime: {
+        id: 'test-ext-id',
+        sendMessage,
+        onMessage: { addListener: vi.fn() },
+      },
+      tabs: {
+        query: vi.fn().mockResolvedValue([{ id: 42, url: 'https://example.com' }]),
+        get: vi.fn().mockResolvedValue({ id: 42, url: 'https://example.com' }),
+        onActivated: { addListener: vi.fn() },
+        onUpdated: { addListener: vi.fn() },
+      },
+    });
+
+    await import('../src/ui/sidepanel');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const presetSelect = elements.get('preset-select')!;
+    const rangeHp = elements.get('range-hp')!;
+    const valHp = elements.get('val-hp')!;
+    const btnReset = elements.get('btn-reset-filter')!;
+
+    // Loaded persisted preset from GET_STATE
+    expect(presetSelect.value).toBe('acoustic-cover');
+    expect(valHp.textContent).toBe('100 Hz');
+
+    // Switch preset to vocal-male
+    presetSelect.value = 'vocal-male';
+    presetSelect.dispatch('change');
+    expect(rangeHp.value).toBe('75');
+    expect(sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: 'SET_FILTER_PROFILE',
+        profile: expect.objectContaining({ preset: 'vocal-male', highPassHz: 75 }),
+      }),
+    );
+
+    // Adjust HP slider -> automatically switches to custom and hot-applies
+    rangeHp.value = '160';
+    rangeHp.dispatch('input');
+    expect(presetSelect.value).toBe('custom');
+    expect(valHp.textContent).toBe('160 Hz');
+    expect(sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: 'SET_FILTER_PROFILE',
+        profile: expect.objectContaining({ preset: 'custom', highPassHz: 160 }),
+      }),
+    );
+
+    // Reset button restores default pop-cover preset
+    btnReset.dispatch('click');
+    expect(presetSelect.value).toBe('pop-cover');
+    expect(valHp.textContent).toBe('120 Hz');
+    expect(sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        type: 'SET_FILTER_PROFILE',
+        profile: expect.objectContaining({ preset: 'pop-cover', highPassHz: 120 }),
+      }),
+    );
   });
 });

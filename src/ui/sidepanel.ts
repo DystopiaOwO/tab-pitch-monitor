@@ -1,4 +1,11 @@
 import { TabAudioCapture } from '../audio/capture';
+import {
+  DEFAULT_PRESET_ID,
+  getPresetProfile,
+  isNamedFilterPreset,
+  sanitizeFilterProfile,
+  type AudioFilterProfile,
+} from '../core/filter-profile';
 import { frequencyToNoteInfo } from '../core/note';
 import { createEmptySession, emptyStats, formatCsv, updateStatsWithEntry } from '../core/session';
 import type { PitchDetectionResult, PitchLogEntry, PitchStats, TabPitchSession } from '../core/types';
@@ -10,6 +17,19 @@ const btnToggle = document.getElementById('btn-toggle') as HTMLButtonElement;
 const btnClear = document.getElementById('btn-clear') as HTMLButtonElement;
 const btnExport = document.getElementById('btn-export') as HTMLButtonElement;
 const errorBanner = document.getElementById('error-banner') as HTMLDivElement;
+
+const presetSelect = document.getElementById('preset-select') as HTMLSelectElement;
+const rangeHp = document.getElementById('range-hp') as HTMLInputElement;
+const rangeLp = document.getElementById('range-lp') as HTMLInputElement;
+const rangeMidCut = document.getElementById('range-midcut') as HTMLInputElement;
+const rangeYin = document.getElementById('range-yin') as HTMLInputElement;
+const chkSteepHp = document.getElementById('chk-steep-hp') as HTMLInputElement;
+const chkCenter = document.getElementById('chk-center') as HTMLInputElement;
+const btnResetFilter = document.getElementById('btn-reset-filter') as HTMLButtonElement;
+const valHp = document.getElementById('val-hp') as HTMLElement;
+const valLp = document.getElementById('val-lp') as HTMLElement;
+const valMidCut = document.getElementById('val-midcut') as HTMLElement;
+const valYin = document.getElementById('val-yin') as HTMLElement;
 
 const currentNoteEl = document.getElementById('current-note') as HTMLDivElement;
 const currentFreqEl = document.getElementById('current-freq') as HTMLSpanElement;
@@ -28,8 +48,52 @@ let currentTabId: number | null = null;
 let activeTabUrl: string | undefined;
 let canTabCapture = false;
 let session: TabPitchSession = createEmptySession(0);
+let filterProfile: AudioFilterProfile = getPresetProfile(DEFAULT_PRESET_ID);
 const externalCapture = new TabAudioCapture();
 let externalCaptureTabId: number | null = null;
+
+function renderFilterControls(): void {
+  presetSelect.value = filterProfile.preset;
+  rangeHp.value = String(filterProfile.highPassHz);
+  rangeLp.value = String(filterProfile.lowPassHz);
+  rangeMidCut.value = String(filterProfile.midCutDb);
+  rangeYin.value = String(filterProfile.yinThreshold);
+  chkSteepHp.checked = filterProfile.steepHighPass;
+  chkCenter.checked = filterProfile.centerExtract;
+  valHp.textContent = `${filterProfile.highPassHz} Hz`;
+  valLp.textContent = `${filterProfile.lowPassHz} Hz`;
+  valMidCut.textContent = `${filterProfile.midCutDb} dB`;
+  valYin.textContent = filterProfile.yinThreshold.toFixed(2);
+}
+
+function applyFilterProfile(next: AudioFilterProfile): void {
+  filterProfile = sanitizeFilterProfile(next);
+  renderFilterControls();
+  externalCapture.updateProfile(filterProfile);
+  if (isExtensionContext()) {
+    void chrome.runtime
+      .sendMessage({
+        type: 'SET_FILTER_PROFILE',
+        profile: filterProfile,
+      } satisfies ExtensionMessage)
+      .catch(() => {});
+  }
+}
+
+function applyCustomAdjustment(): void {
+  const yinThreshold = Number(rangeYin.value);
+  applyFilterProfile({
+    ...filterProfile,
+    preset: 'custom',
+    highPassHz: Number(rangeHp.value),
+    lowPassHz: Number(rangeLp.value),
+    midCutDb: Number(rangeMidCut.value),
+    yinThreshold,
+    sustainYinThreshold: Number((yinThreshold + 0.1).toFixed(2)),
+    steepHighPass: chkSteepHp.checked,
+    centerExtract: chkCenter.checked,
+  });
+}
 
 function isExtensionContext(): boolean {
   return typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id);
@@ -162,7 +226,15 @@ async function syncFromBackground(tabId: number, url?: string): Promise<void> {
   const response = (await chrome.runtime.sendMessage({
     type: 'GET_STATE',
     tabId,
-  } satisfies ExtensionMessage)) as { session: TabPitchSession; canTabCapture?: boolean } | undefined;
+  } satisfies ExtensionMessage)) as
+    | { session: TabPitchSession; canTabCapture?: boolean; filterProfile?: AudioFilterProfile }
+    | undefined;
+
+  if (response?.filterProfile) {
+    filterProfile = sanitizeFilterProfile(response.filterProfile);
+    externalCapture.updateProfile(filterProfile);
+    renderFilterControls();
+  }
 
   if (response?.session && currentTabId === tabId) {
     session = response.session;
@@ -238,6 +310,7 @@ btnToggle.addEventListener('click', () => {
         type: 'START_EXTERNAL_CAPTURE',
         tabId: targetTabId,
       } satisfies ExtensionMessage);
+      externalCapture.updateProfile(filterProfile);
       await externalCapture.startWithStream(
         stream,
         {
@@ -285,9 +358,31 @@ btnClear.addEventListener('click', () => {
 
 btnExport.addEventListener('click', exportCsv);
 
+presetSelect.addEventListener('change', () => {
+  const selected = presetSelect.value;
+  if (isNamedFilterPreset(selected)) {
+    applyFilterProfile(getPresetProfile(selected));
+  }
+});
+
+rangeHp.addEventListener('input', applyCustomAdjustment);
+rangeLp.addEventListener('input', applyCustomAdjustment);
+rangeMidCut.addEventListener('input', applyCustomAdjustment);
+rangeYin.addEventListener('input', applyCustomAdjustment);
+chkSteepHp.addEventListener('change', applyCustomAdjustment);
+chkCenter.addEventListener('change', applyCustomAdjustment);
+btnResetFilter.addEventListener('click', () => {
+  applyFilterProfile(getPresetProfile(DEFAULT_PRESET_ID));
+});
+
 if (isExtensionContext()) {
   chrome.runtime.onMessage.addListener((message: ExtensionMessage) => {
     if (message.type === 'STATE_SYNC') {
+      if (message.filterProfile) {
+        filterProfile = sanitizeFilterProfile(message.filterProfile);
+        externalCapture.updateProfile(filterProfile);
+        renderFilterControls();
+      }
       if (message.session.tabId === externalCaptureTabId && !message.session.isCapturing) {
         externalCapture.stop();
         externalCaptureTabId = null;
@@ -349,6 +444,7 @@ if (isExtensionContext()) {
     }
   });
 } else {
+  renderFilterControls();
   renderAll();
 }
 

@@ -5,6 +5,7 @@ export interface YinOptions {
   minFreq?: number;
   maxFreq?: number;
   threshold?: number;
+  sustainFallbackThreshold?: number;
   rmsThreshold?: number;
   isSustaining?: boolean;
 }
@@ -81,7 +82,7 @@ export function detectPitchYin(
   }
 
   if (tauEstimate === -1 && isSustaining) {
-    let bestVal = SUSTAIN_FALLBACK_THRESHOLD;
+    let bestVal = options.sustainFallbackThreshold ?? SUSTAIN_FALLBACK_THRESHOLD;
     for (let tau = minTau + 1; tau < maxTau; tau++) {
       const val = cmndf[tau];
       if (val <= bestVal && val <= cmndf[tau - 1] && val <= cmndf[tau + 1]) {
