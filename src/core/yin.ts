@@ -6,12 +6,18 @@ export interface YinOptions {
   maxFreq?: number;
   threshold?: number;
   rmsThreshold?: number;
+  isSustaining?: boolean;
+  previousFreq?: number;
 }
 
-const DEFAULT_MIN_FREQ = 50;
-const DEFAULT_MAX_FREQ = 2000;
-const DEFAULT_THRESHOLD = 0.15;
-const DEFAULT_RMS_THRESHOLD = 0.01;
+const DEFAULT_MIN_FREQ = 80;
+const DEFAULT_MAX_FREQ = 1300;
+const DEFAULT_THRESHOLD = 0.25;
+const SUSTAIN_THRESHOLD = 0.35;
+const SUSTAIN_FALLBACK_THRESHOLD = 0.38;
+const DEFAULT_RMS_THRESHOLD = 0.005;
+const SUSTAIN_RMS_THRESHOLD = 0.0025;
+const OCTAVE_CHECK_TOLERANCE = 0.08;
 
 export function computeRms(buffer: Float32Array): number {
   let sum = 0;
@@ -22,6 +28,10 @@ export function computeRms(buffer: Float32Array): number {
   return Math.sqrt(sum / buffer.length);
 }
 
+function semitoneDistance(freqA: number, freqB: number): number {
+  return Math.abs(12 * Math.log2(freqA / freqB));
+}
+
 export function detectPitchYin(
   buffer: Float32Array,
   sampleRate: number,
@@ -29,8 +39,9 @@ export function detectPitchYin(
 ): PitchDetectionResult | null {
   const minFreq = options.minFreq ?? DEFAULT_MIN_FREQ;
   const maxFreq = options.maxFreq ?? DEFAULT_MAX_FREQ;
-  const threshold = options.threshold ?? DEFAULT_THRESHOLD;
-  const rmsThreshold = options.rmsThreshold ?? DEFAULT_RMS_THRESHOLD;
+  const isSustaining = options.isSustaining ?? false;
+  const threshold = options.threshold ?? (isSustaining ? SUSTAIN_THRESHOLD : DEFAULT_THRESHOLD);
+  const rmsThreshold = options.rmsThreshold ?? (isSustaining ? SUSTAIN_RMS_THRESHOLD : DEFAULT_RMS_THRESHOLD);
 
   if (buffer.length < 4 || sampleRate <= 0) {
     return null;
@@ -73,8 +84,50 @@ export function detectPitchYin(
     }
   }
 
+  if (tauEstimate === -1 && isSustaining) {
+    let bestVal = SUSTAIN_FALLBACK_THRESHOLD;
+    for (let tau = minTau + 1; tau < maxTau; tau++) {
+      const val = cmndf[tau];
+      if (val <= bestVal && val <= cmndf[tau - 1] && val <= cmndf[tau + 1]) {
+        bestVal = val;
+        tauEstimate = tau;
+      }
+    }
+  }
+
   if (tauEstimate === -1) {
     return null;
+  }
+
+  // Octave-error guard: prefer a clear local minimum near 2 * tau (fundamental)
+  const doubleTau = tauEstimate * 2;
+  if (doubleTau <= maxTau) {
+    const start = Math.max(minTau + 1, Math.floor(doubleTau * 0.92));
+    const end = Math.min(maxTau - 1, Math.ceil(doubleTau * 1.08));
+    let bestSubTau = -1;
+    let bestSubVal = Number.POSITIVE_INFINITY;
+    for (let tau = start; tau <= end; tau++) {
+      const val = cmndf[tau];
+      if (val <= cmndf[tau - 1] && val <= cmndf[tau + 1] && val < bestSubVal) {
+        bestSubVal = val;
+        bestSubTau = tau;
+      }
+    }
+    if (bestSubTau !== -1) {
+      const prevFreq = options.previousFreq;
+      const matchesPrevFundamental =
+        prevFreq !== undefined &&
+        prevFreq > 0 &&
+        bestSubVal <= SUSTAIN_FALLBACK_THRESHOLD &&
+        semitoneDistance(sampleRate / bestSubTau, prevFreq) < 3 &&
+        semitoneDistance(sampleRate / tauEstimate, prevFreq) >= 9;
+      if (
+        bestSubVal < cmndf[tauEstimate] - 0.01 ||
+        (matchesPrevFundamental && bestSubVal <= cmndf[tauEstimate] + OCTAVE_CHECK_TOLERANCE)
+      ) {
+        tauEstimate = bestSubTau;
+      }
+    }
   }
 
   let refinedTau = tauEstimate;
