@@ -18,6 +18,8 @@ const SUSTAIN_FALLBACK_THRESHOLD = 0.38;
 const DEFAULT_RMS_THRESHOLD = 0.005;
 const SUSTAIN_RMS_THRESHOLD = 0.0025;
 const OCTAVE_CHECK_TOLERANCE = 0.08;
+const OCTAVE_BETTER_MARGIN = 0.05;
+const OCTAVE_PREV_UNSTABLE_THRESHOLD = 0.15;
 
 export function computeRms(buffer: Float32Array): number {
   let sum = 0;
@@ -118,11 +120,12 @@ export function detectPitchYin(
       const matchesPrevFundamental =
         prevFreq !== undefined &&
         prevFreq > 0 &&
+        cmndf[tauEstimate] >= OCTAVE_PREV_UNSTABLE_THRESHOLD &&
         bestSubVal <= SUSTAIN_FALLBACK_THRESHOLD &&
         semitoneDistance(sampleRate / bestSubTau, prevFreq) < 3 &&
         semitoneDistance(sampleRate / tauEstimate, prevFreq) >= 9;
       if (
-        bestSubVal < cmndf[tauEstimate] - 0.01 ||
+        bestSubVal < cmndf[tauEstimate] - OCTAVE_BETTER_MARGIN ||
         (matchesPrevFundamental && bestSubVal <= cmndf[tauEstimate] + OCTAVE_CHECK_TOLERANCE)
       ) {
         tauEstimate = bestSubTau;

@@ -100,6 +100,21 @@ describe('YIN pitch detection', () => {
     expect(result!.note).toBe('D4');
     expect(Math.abs(result!.frequency - 293.66)).toBeLessThan(8.0);
   });
+
+  it('allows real upward octave jump even when previousFreq is set', () => {
+    const a5 = createSineWave(880, sampleRate, bufferSize);
+    const result = detectPitchYin(a5, sampleRate, { isSustaining: true, previousFreq: 440 });
+    expect(result).not.toBeNull();
+    expect(result!.note).toBe('A5');
+    expect(Math.abs(result!.frequency - 880)).toBeLessThan(1.5);
+  });
+
+  it('does not pull clear noisy upward octave down to previousFreq', () => {
+    const noisyA5 = addDeterministicNoise(createSineWave(880, sampleRate, bufferSize, 0.35), 0.1);
+    const result = detectPitchYin(noisyA5, sampleRate, { isSustaining: true, previousFreq: 440 });
+    expect(result).not.toBeNull();
+    expect(result!.note).toBe('A5');
+  });
 });
 
 describe('PitchStabilizer', () => {
