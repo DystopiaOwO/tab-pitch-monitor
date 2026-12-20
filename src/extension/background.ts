@@ -1,13 +1,20 @@
 import { createEmptySession, emptyStats, updateStatsWithEntry } from '../core/session';
 import type { PitchLogEntry, TabPitchSession } from '../core/types';
-import type { ExtensionMessage } from './messages';
+import {
+  isCapturableTabUrl,
+  TAB_NOT_INVOKED_MESSAGE,
+  UNCAPTURABLE_TAB_MESSAGE,
+  type ExtensionMessage,
+} from './messages';
 
 const MAX_LOG_ENTRIES = 5000;
 const LOG_MIN_INTERVAL_MS = 100;
 
 const sessions = new Map<number, TabPitchSession>();
 const lastLoggedAt = new Map<number, number>();
+const invokedTabIds = new Set<number>();
 let capturingTabId: number | null = null;
+let capturingMode: 'offscreen' | 'external' | null = null;
 
 function storageKey(tabId: number): string {
   return `pitch_session_${tabId}`;
@@ -52,16 +59,24 @@ async function ensureOffscreenDocument(): Promise<void> {
   });
 }
 
+function broadcastState(session: TabPitchSession): void {
+  broadcast({ type: 'STATE_SYNC', session, canTabCapture: invokedTabIds.has(session.tabId) });
+}
+
 async function stopCapture(tabId: number): Promise<void> {
   if (capturingTabId === tabId) {
+    const mode = capturingMode;
     capturingTabId = null;
-    broadcast({ type: 'OFFSCREEN_STOP' });
+    capturingMode = null;
+    if (mode === 'offscreen') {
+      broadcast({ type: 'OFFSCREEN_STOP' });
+    }
   }
   const session = await getSession(tabId);
   if (session.isCapturing) {
     session.isCapturing = false;
     await persistSession(session);
-    broadcast({ type: 'STATE_SYNC', session });
+    broadcastState(session);
   }
 }
 
@@ -79,6 +94,12 @@ function getTabMediaStreamId(tabId: number): Promise<string> {
 }
 
 async function startCapture(tabId: number): Promise<void> {
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (!isCapturableTabUrl(tab?.url)) {
+    broadcast({ type: 'CAPTURE_ERROR', tabId, error: UNCAPTURABLE_TAB_MESSAGE });
+    return;
+  }
+
   if (capturingTabId !== null && capturingTabId !== tabId) {
     await stopCapture(capturingTabId);
   }
@@ -90,24 +111,64 @@ async function startCapture(tabId: number): Promise<void> {
     session.isCapturing = true;
     session.startedAt ??= Date.now();
     capturingTabId = tabId;
+    capturingMode = 'offscreen';
     await persistSession(session);
 
     broadcast({ type: 'OFFSCREEN_START', tabId, streamId });
-    broadcast({ type: 'STATE_SYNC', session });
+    broadcastState(session);
   } catch (err) {
     capturingTabId = null;
+    capturingMode = null;
     const message = err instanceof Error ? err.message : String(err);
+    if (message.includes('not been invoked')) {
+      invokedTabIds.delete(tabId);
+      const session = await getSession(tabId);
+      broadcastState(session);
+      broadcast({ type: 'CAPTURE_ERROR', tabId, error: TAB_NOT_INVOKED_MESSAGE });
+      return;
+    }
     broadcast({ type: 'CAPTURE_ERROR', tabId, error: message });
   }
 }
 
-chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+async function startExternalCapture(tabId: number): Promise<void> {
+  if (capturingTabId !== null && capturingTabId !== tabId) {
+    await stopCapture(capturingTabId);
+  } else if (capturingTabId === tabId && capturingMode === 'offscreen') {
+    broadcast({ type: 'OFFSCREEN_STOP' });
+  }
+
+  const session = await getSession(tabId);
+  session.isCapturing = true;
+  session.startedAt ??= Date.now();
+  capturingTabId = tabId;
+  capturingMode = 'external';
+  await persistSession(session);
+  broadcastState(session);
+}
+
+chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
+
+chrome.action.onClicked.addListener((tab) => {
+  if (tab.id !== undefined) {
+    const tabId = tab.id;
+    invokedTabIds.add(tabId);
+    void getSession(tabId).then((session) => broadcastState(session));
+  }
+  // Call synchronously inside onClicked to preserve the user gesture and activeTab grant.
+  void chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+});
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (capturingTabId === tabId) {
+    const mode = capturingMode;
     capturingTabId = null;
-    broadcast({ type: 'OFFSCREEN_STOP' });
+    capturingMode = null;
+    if (mode === 'offscreen') {
+      broadcast({ type: 'OFFSCREEN_STOP' });
+    }
   }
+  invokedTabIds.delete(tabId);
   sessions.delete(tabId);
   lastLoggedAt.delete(tabId);
   void chrome.storage.session.remove(storageKey(tabId));
@@ -116,6 +177,11 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendResponse) => {
   if (message.type === 'START_CAPTURE') {
     void startCapture(message.tabId).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
+  if (message.type === 'START_EXTERNAL_CAPTURE') {
+    void startExternalCapture(message.tabId).then(() => sendResponse({ ok: true }));
     return true;
   }
 
@@ -131,7 +197,7 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
       session.startedAt = session.isCapturing ? Date.now() : null;
       lastLoggedAt.delete(message.tabId);
       await persistSession(session);
-      broadcast({ type: 'STATE_SYNC', session });
+      broadcastState(session);
       sendResponse({ ok: true });
     });
     return true;
@@ -139,7 +205,7 @@ chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendRe
 
   if (message.type === 'GET_STATE') {
     void getSession(message.tabId).then((session) => {
-      sendResponse({ session });
+      sendResponse({ session, canTabCapture: invokedTabIds.has(message.tabId) });
     });
     return true;
   }

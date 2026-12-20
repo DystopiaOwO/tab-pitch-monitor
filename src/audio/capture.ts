@@ -7,6 +7,10 @@ export interface TabAudioCaptureCallbacks {
   onError?: (error: Error) => void;
 }
 
+export interface TabAudioCaptureOptions {
+  passthroughToDestination?: boolean;
+}
+
 interface TabMediaTrackConstraints extends MediaTrackConstraints {
   mandatory: {
     chromeMediaSource: 'tab';
@@ -31,33 +35,57 @@ export class TabAudioCapture {
     };
 
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: audioConstraints,
         video: false,
       });
-
-      this.audioContext = new AudioContext();
-      const source = this.audioContext.createMediaStreamSource(this.stream);
-      const analyser = this.audioContext.createAnalyser();
-      analyser.fftSize = 4096;
-
-      // Connect both to analyser and back to destination so tab audio stays audible.
-      source.connect(analyser);
-      source.connect(this.audioContext.destination);
-
-      const buffer = new Float32Array(analyser.fftSize);
-      const sampleRate = this.audioContext.sampleRate;
-
-      this.timerId = window.setInterval(() => {
-        analyser.getFloatTimeDomainData(buffer);
-        const raw = detectPitchYin(buffer, sampleRate);
-        const stabilized = this.stabilizer.push(raw);
-        callbacks.onPitch(stabilized, Date.now());
-      }, 50);
+      this.attachStream(stream, callbacks, true);
     } catch (err) {
       this.stop();
       callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
+  }
+
+  async startWithStream(
+    stream: MediaStream,
+    callbacks: TabAudioCaptureCallbacks,
+    options?: TabAudioCaptureOptions,
+  ): Promise<void> {
+    this.stop();
+    try {
+      this.attachStream(stream, callbacks, options?.passthroughToDestination ?? true);
+    } catch (err) {
+      this.stop();
+      callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  private attachStream(
+    stream: MediaStream,
+    callbacks: TabAudioCaptureCallbacks,
+    passthroughToDestination: boolean,
+  ): void {
+    this.stream = stream;
+    this.audioContext = new AudioContext();
+    const source = this.audioContext.createMediaStreamSource(stream);
+    const analyser = this.audioContext.createAnalyser();
+    analyser.fftSize = 4096;
+
+    source.connect(analyser);
+    if (passthroughToDestination) {
+      // Keep tabCapture audio audible; skip for getDisplayMedia to avoid echo.
+      source.connect(this.audioContext.destination);
+    }
+
+    const buffer = new Float32Array(analyser.fftSize);
+    const sampleRate = this.audioContext.sampleRate;
+
+    this.timerId = window.setInterval(() => {
+      analyser.getFloatTimeDomainData(buffer);
+      const raw = detectPitchYin(buffer, sampleRate);
+      const stabilized = this.stabilizer.push(raw);
+      callbacks.onPitch(stabilized, Date.now());
+    }, 50);
   }
 
   stop(): void {
